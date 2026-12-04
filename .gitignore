@@ -30,8 +30,5 @@ data/e2e-run-ledger.xlsx
 # are transient, machine-specific and meaningless to anyone else.
 ~$*
 
-# Claude Code's instruction set — kept local.
-CLAUDE.md
-
 # Working notes and reviews — kept local.
 docs/
