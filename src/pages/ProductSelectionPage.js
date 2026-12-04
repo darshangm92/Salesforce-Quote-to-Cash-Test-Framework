@@ -64,6 +64,16 @@ const SELECTION_CELL_SELECTOR = 'sb-group.selection';
 const BUSY_SELECTOR = 'sf-loading-spinner#spinner[show="true"]';
 const READY_TIMEOUT_MS = 120_000;
 
+// The grid's empty state. READ FROM THE ORG 2026-11-24, from the CI failure
+// screenshots of run 45370304377: a search that matches nothing paints
+// "No items to display." in place of the rows.
+const EMPTY_RESULTS_TEXT = 'No items to display';
+
+// How long a search is given to produce its first row. The selection screen
+// answers a search in well under a second when it has results, so this is
+// generous; what it bounds is how long an EMPTY result takes to be reported.
+const RESULTS_TIMEOUT_MS = 30_000;
+
 /** Collapses whitespace and case so grid text compares predictably. */
 function normalize(text) {
   return String(text || '').replace(/\s+/g, ' ').trim().toLowerCase();
@@ -174,6 +184,9 @@ class ProductSelectionPage extends BasePage {
       await input.click();
     }
     await input.press('ControlOrMeta+a');
+    // Remembered so an empty result can be reported against the term that
+    // produced it (see waitForResultRows()).
+    this.lastSearchTerm = String(term);
     await input.pressSequentially(String(term), { delay: 20 });
     await input.press('Enter');
 
@@ -208,6 +221,52 @@ class ProductSelectionPage extends BasePage {
     // view is possible. rowIndexOf() reports the real row count if the
     // subsequent lookup goes wrong.
     return false;
+  }
+
+  /**
+   * Waits for the first result row, and names an EMPTY result as such.
+   *
+   * A bare waitFor() here reports an empty search as "locator.waitFor: Timeout
+   * 30000ms exceeded" on `sb-group.selection` — which reads like a selector
+   * that stopped matching, and sends the reader into this file. The screen
+   * itself said something far more specific. MEASURED in CI on 2026-11-24 (run
+   * 45370304377): between 10:02 and 10:05 UTC, CPQ's ProductLookupService
+   * answered searches for `13" Laptop` and `Desktop Computer` with
+   * `totalCount: 0` — HTTP 200, the right quote, the right price book, no
+   * filters — while the same quote's catalogue load had returned 159 products
+   * seconds earlier. The identical `13" Laptop` search passed at 10:07, and
+   * both specs passed locally three times that evening. So an empty result is
+   * the ORG'S SEARCH answering nothing, not a locator problem, and the error
+   * says that.
+   *
+   * Deliberately no re-search. In that run three whole-test retries spread
+   * over 3.5 minutes all got zero rows, so a second search seconds later
+   * would not have helped — and quietly retrying an empty search would hide a
+   * product that really has gone (deactivated, removed from the price book),
+   * which fails exactly the same way.
+   */
+  async waitForResultRows() {
+    try {
+      await this.selectionCells().first().waitFor({ state: 'visible', timeout: RESULTS_TIMEOUT_MS });
+    } catch (e) {
+      const term = this.lastSearchTerm;
+      const empty = await this.editor
+        .getByText(EMPTY_RESULTS_TEXT)
+        .filter(VISIBLE)
+        .first()
+        .isVisible()
+        .catch(() => false);
+      if (!empty) throw e;
+      throw new Error(
+        `CPQ's product search returned NO rows${term ? ` for "${term}"` : ''} — the selection ` +
+          `screen shows "${EMPTY_RESULTS_TEXT}". This is the org's search answering nothing, ` +
+          'not a selector failure. Check in this order: the product is still active ' +
+          '(Product2.IsActive), it still has an active PricebookEntry in the quote\'s price ' +
+          "book, and its name still matches the data file's `name`. If all three hold, the " +
+          "org's search was transiently returning nothing — re-run before changing anything. " +
+          `(Original: ${e.message.split('\n')[0]})`
+      );
+    }
   }
 
   /** Every body row currently in the results grid. */
@@ -316,7 +375,7 @@ class ProductSelectionPage extends BasePage {
     const productName = typeof product === 'object' ? product.name : product;
 
     if (wantedCode) {
-      await this.selectionCells().first().waitFor({ state: 'visible' });
+      await this.waitForResultRows();
       const texts = await this.visibleRowTexts();
       await this.assertGridConsistent(texts.length);
 
@@ -351,7 +410,7 @@ class ProductSelectionPage extends BasePage {
   async rowIndexOfName(productName) {
     // Wait on a checkbox cell rather than a row: the cells are what we index
     // into, so their presence is the signal that matters.
-    await this.selectionCells().first().waitFor({ state: 'visible' });
+    await this.waitForResultRows();
 
     const texts = await this.visibleRowTexts();
     await this.assertGridConsistent(texts.length);
