@@ -8,6 +8,38 @@ Read this file to get running. For *why* something is built the way it is, the r
 
 ---
 
+## Start here
+
+| You want to… | Go to |
+|---|---|
+| Get the suite running on your machine | Sections [1](#1-prerequisites)–[3](#3-how-loginauthentication-works-here), then [2.3 Check your setup](#23-check-your-setup) |
+| See what the suite covers | [tests/README.md](tests/README.md) — the folder map and what every spec proves |
+| Understand one test | The plain-English header at the top of that spec, then [7.2 Anatomy of a spec](#72-anatomy-of-a-spec) |
+| Write your first test | [Section 7](#7-writing-a-new-test), finishing with the checklist in [7.3](#73-definition-of-done) |
+| Work out why a run failed | [Section 11](#11-debugging-a-failing-test) and its [troubleshooting table](#111-troubleshooting) |
+| Contribute a change | [Section 16](#16-contributing-a-change) |
+
+**The short version**, once the Connected App exists ([Section 2.1](#21-create-a-connected-app-one-time-per-org)):
+
+```bash
+npm ci                               # 1. install exactly what the lockfile pins
+npx playwright install --with-deps   # 2. install the browsers
+npm run generate:jwt-cert            # 3. writes .certs/ — upload server.crt to the Connected App
+cp .env.example .env                 # 4. then fill in SF_USERNAME and SF_CONSUMER_KEY
+npm run lint:tags                    # 5. offline check, no org needed
+npm run test:smoke                   # 6. two real tests against the org
+```
+
+**Three rules explain most of this codebase.** Knowing them first makes every file easier to read:
+
+1. **Act in the UI, assert in the API.** Tests drive the real screens, then check the *records* those screens saved. A number on the screen proves the screen updated, not that the quote is right.
+2. **Selectors live in page classes, never in specs.** A spec says *what* to do (`quoteLineEditor.setQuantity(...)`); a class under `src/pages/` knows *how*.
+3. **Wait for a condition, never for a time.** No fixed sleeps. Wait for the busy indicator to clear in the UI, and poll the API for the value you expect to be saved.
+
+> **Command syntax.** Examples use bash. Every `npm run …` script works unchanged on Windows because the scripts use `cross-env`. Two things differ in PowerShell: copy files with `Copy-Item .env.example .env`, and an inline variable such as `SF_ENV=uat npx playwright test …` must be written `npx cross-env SF_ENV=uat playwright test …`.
+
+---
+
 ## Table of contents
 
 1. [Prerequisites](#1-prerequisites)
@@ -25,6 +57,7 @@ Read this file to get running. For *why* something is built the way it is, the r
 13. [CI/CD](#13-cicd)
 14. [Gotchas](#14-gotchas)
 15. [Command cheat sheet](#15-command-cheat-sheet)
+16. [Contributing a change](#16-contributing-a-change)
 
 ---
 
@@ -77,6 +110,28 @@ Fill in the real values — see the comments in [.env.example](.env.example):
 
 `.env`, `.auth/`, and `.certs/` are all gitignored — never commit them.
 
+### 2.3 Check your setup
+
+Three checks, cheapest first. Stop at the first one that fails — each later step depends on the earlier ones.
+
+| # | Command | Touches the org? | What a pass tells you |
+|---|---|---|---|
+| 1 | `npm run lint:tags` | No | Dependencies are installed and every test's tags are valid. |
+| 2 | `npm run test:parallel -- --print-lanes` | No, and it does not log in | Every spec file is claimed by exactly one parallel lane. |
+| 3 | `npm run test:smoke` | **Yes** | Login works end to end and the browser can drive CPQ. |
+
+What success looks like (the counts grow as the suite does):
+
+```
+lint:tags — 27 test(s) in 17 spec file(s), all tags valid.
+...
+Coverage check:
+  17 spec file(s) under tests/
+  RESULT: PASS — every spec belongs to exactly one lane.
+```
+
+The smoke run is two tests and takes a few minutes. It creates an Opportunity, a Quote and quote lines in the org and deletes them again when each test ends. It never creates or deletes Accounts, products or prices. If it fails at login, go to the [troubleshooting table](#111-troubleshooting).
+
 ---
 
 ## 3. How login/authentication works here
@@ -128,8 +183,12 @@ npm run test:serial
 # A single spec file
 npx playwright test tests/pricing/no-rule-fires.spec.js
 
-# By title substring
-npx playwright test -g "volume discount"
+# A single spec file holding several tests, one at a time (gentler on the org)
+npx playwright test tests/pricing-methods/percent-of-total.spec.js --workers=1
+
+# By title substring — check it matches something first with --list
+npx playwright test -g "price book price caps the result"
+npx playwright test -g "price book price caps the result" --list
 
 # Headed / step-debug
 npm run test:headed
@@ -378,6 +437,87 @@ A **flow** is a business transition — several page objects, plus polling for a
 
 Add one when the same multi-screen transition is about to appear in a second spec, not before — an empty flow file is a promise the framework can't keep.
 
+### 7.2 Anatomy of a spec
+
+Every spec in this repo has the same ten parts in the same order. This skeleton is condensed from [tests/pricing-methods/percent-of-total.spec.js](tests/pricing-methods/percent-of-total.spec.js) — it shows the shape and is not runnable as written.
+
+```js
+// (1) ORIENTATION HEADER: WHAT THIS PROVES / WHY IT MATTERS / HOW IT WORKS /
+//     IF THIS FAILS, LOOK HERE FIRST — plain English, written for someone new to CPQ.
+
+// (2) Import test and expect from the project's fixtures, never from '@playwright/test'.
+//     That file is what makes cpqData, sf and the page-class fixtures exist.
+const { test, expect } = require('../../src/fixtures/cpqFixtures');
+const { loadJson } = require('../../src/utils/dataProvider');
+const { quoteSimpleProducts } = require('../../src/flows');
+const session = require('../../.auth/sf-session.json');   // the org URL, written at login
+
+// (3) Inputs AND expected outcomes come from data/, not from numbers typed into the spec.
+const data = loadJson('pricing-methods.json');
+
+// (4) Tags go in the `tag` option: at least one @type: and one @domain:.
+test.describe('Percent of total', { tag: ['@type:regression', '@domain:pricing'] }, () => {
+
+  // (5) Optional guard: read the org's configuration through the API and fail fast,
+  //     before a browser opens, if it no longer matches what the test assumes.
+  test.beforeAll(async ({ sf }) => { /* read-only checks */ });
+
+  // (6) Ask for fixtures by name. Never write `new SomePage(page)`.
+  test('uncategorized lines contribute nothing',
+    async ({ cpqData, sf, quotePage, quoteLineEditor, productSelection }) => {
+
+      // (7) SEED through the API and reach the screen — usually one call to a flow.
+      const { quoteId } = await quoteSimpleProducts(
+        { cpqData, sf, quotePage, quoteLineEditor, productSelection },
+        { instanceUrl: session.instanceUrl, account: data.accounts.percentOfTotal, /* ... */ }
+      );
+
+      // (8) ACT in the UI, through page-class methods only. No selectors here.
+      await quoteLineEditor.setQuantity(null, 'ROUTER', 5);   // null = this quote has no groups
+      await quoteLineEditor.calculate();
+      await quoteLineEditor.quickSave();
+
+      // (9) WAIT for the saved VALUE, then ASSERT on the record.
+      const where = `SBQQ__Quote__c = '${quoteId}' AND SBQQ__ProductCode__c = 'ROUTER'`;
+      await sf.pollForRecords(
+        `SELECT Id FROM SBQQ__QuoteLine__c WHERE ${where} AND SBQQ__Quantity__c = 5`
+      );
+      const [line] = await sf.query(
+        `SELECT SBQQ__NetTotal__c FROM SBQQ__QuoteLine__c WHERE ${where}`
+      );
+      expect(line.SBQQ__NetTotal__c, 'ROUTER net total at quantity 5').toBe(500);
+    });
+  // (10) No clean-up code. The cpqData fixture deletes what the test created.
+});
+```
+
+| Fixture | Use it for | Never use it for |
+|---|---|---|
+| `cpqData` | Creating records. Everything it creates is recorded and deleted when the test ends. | — |
+| `sf` | Reading: `sf.query`, `sf.record`, `sf.pollForRecords`, `sf.pollForFieldValue`. | Writing. It is read-only by design. |
+| `quoteLineEditor`, `productSelection`, `quotePage`, … | Every click and every value read from a screen. | — |
+| `page` | Passing to a helper that needs the browser tab (a screenshot, for example). | Locating elements directly in a spec. |
+
+Two details in step (9) catch most newcomers:
+
+- **Wait for the new value, not for the row.** The ROUTER line already existed at quantity 1. Polling for "a ROUTER line exists" succeeds instantly on that old row and the test then reads stale numbers. Put the value you expect (`SBQQ__Quantity__c = 5`) in the `WHERE` clause.
+- **Give every `expect` a message.** `expected 500, received 100` says little; `ROUTER net total at quantity 5: expected 500, received 100` says which check failed. For money, use `expectMoney` from [tests/pricing/expectations.js](tests/pricing/expectations.js), which compares numerically with a cent of tolerance.
+
+### 7.3 Definition of done
+
+A new test is finished when every line here is true:
+
+- [ ] Opens with the four-part orientation header, in plain English.
+- [ ] Records are created through `cpqData` (directly or through a flow) and nothing is cleaned up by hand.
+- [ ] No selector appears in the spec. Clicks live in a page class; multi-screen transitions live in a flow.
+- [ ] Inputs and expected outcomes come from a file in `data/`, with unknown values left as explicit `[SPECIFY]` placeholders.
+- [ ] Every persisted outcome is asserted on the record through `sf`. Any step that asserts only on a displayed value says so in the header.
+- [ ] No fixed waits. Polls name the value being waited for.
+- [ ] Tagged with at least one `@type:` and one `@domain:` through the `tag` option, and `npm run lint:tags` passes.
+- [ ] `npm run test:parallel -- --print-lanes` reports `RESULT: PASS`.
+- [ ] The spec passes on its own against the Developer org: `npx playwright test tests/<folder>/<name>.spec.js --workers=1`.
+- [ ] The folder's `README.md` and the spec table in [tests/README.md](tests/README.md) mention the new spec.
+
 ---
 
 ## 8. Adding a new page object
@@ -463,6 +603,35 @@ npm run test:debug                               # step through with the Inspect
 ```
 
 Trace, video, and screenshot are all retained automatically on failure (`playwright.config.js`), so `show-trace` on a failed run's trace.zip is usually the fastest path to a root cause — it replays the exact DOM state, network calls, and console output at the moment of failure. `artifacts/evidence/` (Section 4) is worth a look too: it's a screenshot per documented validation point, not just per failure, so you can see what the screen looked like at each step leading up to one.
+
+**Read the terminal output before opening anything else.** The suite logs what it is doing in prefixed lines, and a wrong number is often explained there already:
+
+| Prefix | Printed by | Tells you |
+|---|---|---|
+| `[poll]` | `src/utils/waitForAsync.js` | Each attempt of a wait: elapsed time and `found/needed`. A climb in elapsed time across runs means the org is slowing down. |
+| `[account]` | `src/utils/pricingData.js` | Which Account a scenario resolved to, and whether by name or by predicate. |
+| `[evidence]` | `src/utils/evidence.js` | A screenshot that could not be taken. Never fails a test. |
+| `[block pricing]`, `[percent of total]`, … | The spec or its config guard | The configuration that was read and the arithmetic behind an expectation. |
+
+### 11.1 Troubleshooting
+
+| What you see | Usual cause | Fix |
+|---|---|---|
+| `Salesforce auth failed: 400 …invalid_client_id…` | `SF_CONSUMER_KEY` is wrong, or the Connected App has not finished activating. | Re-copy the Consumer Key (2.1 step 7). A new app can take several minutes to become usable. |
+| `Salesforce auth failed: 400 …user hasn't approved this consumer…` | The running user is not pre-authorized on the app. | 2.1 step 6: "Admin approved users are pre-authorized", plus the user's profile or permission set. |
+| `Salesforce auth failed: 400 …invalid assertion…` (or an audience error) | The certificate uploaded to the app does not match `.certs/server.key`, or `SF_ENV` points at the wrong login host (`developer` uses login.salesforce.com; `sandbox` and `uat` use test.salesforce.com). | Re-upload `.certs/server.crt`, or correct `SF_ENV`. |
+| `secretOrPrivateKey must have a value` | No private key was found: `.certs/server.key` is missing and `SF_JWT_PRIVATE_KEY` is unset. | Run `npm run generate:jwt-cert` and upload the new `server.crt`. |
+| `Project(s) "uat" not found. Available projects: "developer"` | `--project` and `SF_ENV` disagree. Only the project named for `SF_ENV` exists. | Set both to the same org, or set `SF_ENV` and drop `--project`. |
+| `Unsupported SF_ENV "…"` | A typo in `SF_ENV`. | Use `developer`, `sandbox` or `uat`. |
+| `Cannot find module '../../.auth/sf-session.json'` | Specs read the session file when they load, and it only exists after a real run has logged in. Typical on a fresh clone when the first command is `npx playwright test --list`. | Run any real test once (`npm run test:smoke`); login writes the file. |
+| `Error: No tests found` | A `--grep` or `-g` pattern that matches nothing, usually a mistyped tag. | `npm run lint:tags`, and add `--list` to see what a pattern selects. |
+| `… is still an unresolved placeholder` | A `[SPECIFY]` value in a data file reached a test. | Confirm the value in the org and fill in the path the message names (Section 10). |
+| `Account "…" was not found in this org` / `No Account satisfies the predicate …` | The suite looks Accounts up and never creates them; your org lacks the sample account the scenario needs. | Create or edit an Account to match, or point the data-file entry at one that exists. |
+| A config guard fails in `beforeAll`, naming a record and a field | Org configuration (a price tier, a percentage, a product's category) differs from the data file. | The message says what was found and what was needed. Decide which is right and fix that one — do not edit the expectation just to pass. |
+| `Timed out … waiting for …`, with the SOQL in the message | Either the org's async work is slow, or the query can never match. | Read the SOQL first: a mistyped field or a filter that cannot match returns zero rows forever. Any failed Apex job is listed in the same message. |
+| Quote Line Editor readiness timeout (180s), often passing on retry | Several editors cold-loading against one org at once. | Run with `--workers=1`, or lower `--max-concurrent` for `test:parallel`. |
+| A record-edit dialog that never closes, or `STORAGE_LIMIT_EXCEEDED` in the output | The org is out of data storage, so every save is rejected. Deleted records still count while they sit in the Recycle Bin. | Empty the org's Recycle Bin, then remove old test data: `npm run cleanup:e2e` prints the plan and `-- --confirm` executes it (Section 13.1). |
+| A test passes only on retry | Usually timing. Occasionally a real defect that happens to be intermittent. | Open the first attempt's trace. Do not raise `retries` to make it go away. |
 
 ---
 
@@ -597,7 +766,9 @@ npm run allure:open
 | Serial tests only | `npm run test:serial` |
 | One domain | `npx playwright test --grep "@domain:pricing"` |
 | One file | `npx playwright test tests/pricing/no-rule-fires.spec.js` |
-| By title | `npx playwright test -g "volume discount"` |
+| One file, one test at a time | `npx playwright test <spec> --workers=1` |
+| By title | `npx playwright test -g "price book price caps the result"` |
+| See what a filter selects (no run) | add `--list` to any `playwright test` command |
 | Headed | `npm run test:headed` |
 | Step-debug | `npm run test:debug` |
 | Keep data for debugging | `npm run test:keep-data` |
@@ -611,3 +782,39 @@ npm run allure:open
 | Open last report | `npm run report` |
 | Open a trace | `npx playwright show-trace <path-to-trace.zip>` |
 | Generate/open Allure | `npm run allure:generate` / `npm run allure:open` / `npm run allure:serve` |
+| Build the report the way CI does | `npm run allure:ci` |
+
+---
+
+## 16. Contributing a change
+
+The same five steps apply to a new spec, a page-class fix, a data-file value, and a workflow edit.
+
+**1. Branch before the first edit.**
+
+```bash
+git checkout main
+git pull
+git checkout -b feature-<brief-description>     # e.g. feature-block-pricing-spec
+```
+
+Name the branch for the work, in kebab-case, one branch per unit of work. Work goes to `main` through a pull request because that is where the merge gate runs. This applies to `data/` and `.github/workflows/` as much as to `src/` and `tests/`: a wrong number in a data file or a wrong `--grep` in a workflow does not error, it passes green having tested the wrong thing.
+
+**2. Make the change** following Section 7 (tests), Section 8 (page objects), Section 9 (the API layer) or Section 10 (data).
+
+**3. Check it, cheapest first.** The first four cost nothing and never touch the org.
+
+| Check | Command | Catches |
+|---|---|---|
+| Syntax | `node --check path/to/file.js` | A file that will not load. |
+| Tags and merge-gate coverage | `npm run lint:tags` | A tag outside the taxonomy; a CI slice matching no tests; a test no slice runs. |
+| Test discovery | `npx playwright test --list` | A spec that fails to load; an unexpected change in the test count. |
+| Lane coverage | `npm run test:parallel -- --print-lanes` | A spec no parallel lane would run. |
+| The spec itself | `npx playwright test tests/<folder>/<name>.spec.js --workers=1` | Whether it actually passes. **Writes to the org.** |
+| Its neighbours | `npm run test:parallel -- --lanes=<lane>` | Whether you broke a sibling spec. **Writes to the org.** |
+
+**4. Leave the measurement comments alone.** Any comment or `_`-prefixed JSON key containing `MEASURED`, `READ FROM THE ORG`, `CONFIRMED`, `VERIFIED` or a date is a record of what a real org did on a real day. Do not reword, shorten or delete one, even to tidy it. If the fact has changed, add a new dated note beside the old one. Likewise, keep any comment that explains why an obvious alternative was rejected — it is there so nobody tries it again.
+
+**5. Open a pull request.** The merge gate ([Section 13](#13-cicd)) runs the tag lint and three tag slices on Chromium. Journeys do not run on a pull request; they run in the nightly full suite. If your change touches a journey, run `npm run test:journey` locally and say so in the pull request.
+
+Never commit `.env`, `.auth/` or `.certs/`, and never add an interactive login to a test.
